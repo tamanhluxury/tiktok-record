@@ -1,0 +1,112 @@
+name: Test record
+
+# Smoke test: find the first live user in src/username.txt and record a short clip.
+on:
+  workflow_dispatch:
+    inputs:
+      username:
+        description: 'Username to record (empty = auto-pick first live user from username.txt)'
+        required: false
+        default: ''
+      duration:
+        description: 'Recording length in seconds'
+        required: false
+        default: '60'
+      max_scan:
+        description: 'Max users to scan when auto-picking'
+        required: false
+        default: '300'
+
+jobs:
+  test-record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          python -m pip install -q --upgrade pip
+          pip install -q -r ./src/requirements.txt
+
+      - name: Write cookies from secret
+        env:
+          TIKTOK_COOKIES: ${{ secrets.TIKTOK_COOKIES }}
+        run: |
+          if [ -n "$TIKTOK_COOKIES" ]; then
+            printf '%s' "$TIKTOK_COOKIES" > src/cookies.json
+          else
+            echo "WARNING: secret TIKTOK_COOKIES is empty"
+            echo '{}' > src/cookies.json
+          fi
+          echo '{}' > src/telegram.json
+          python -c "import json;d=json.load(open('src/cookies.json'));print('cookies keys:',len(d),'| sessionid present:', 'sessionid' in d)"
+
+      - name: Check TikTok login
+        continue-on-error: true
+        env:
+          CHECK_SKIP_LOOKUP: '1'
+        run: python .github/scripts/check_cookies.py
+
+      - name: Pick a live user
+        id: pick
+        env:
+          INPUT_USER: ${{ github.event.inputs.username }}
+          MAX_SCAN: ${{ github.event.inputs.max_scan }}
+        working-directory: src
+        run: |
+          python - <<'EOF'
+          import json, os, sys
+          from core.tiktok_api import TikTokAPI
+          user = os.environ.get("INPUT_USER", "").strip().lstrip("@")
+          if not user:
+              api = TikTokAPI(proxy=None, cookies=json.load(open("cookies.json")))
+              names = [l.strip().lstrip("@") for l in open("username.txt", encoding="utf-8") if l.strip()]
+              limit = int(os.environ.get("MAX_SCAN") or 300)
+              for i, name in enumerate(names[:limit], 1):
+                  try:
+                      room_id = api.get_room_id_from_user(name)
+                      if room_id and api.is_room_alive(room_id):
+                          print(f"[{i}] LIVE: {name} (room {room_id})")
+                          user = name
+                          break
+                      print(f"[{i}] offline: {name}")
+                  except Exception as e:
+                      print(f"[{i}] error {name}: {e}")
+          if not user:
+              print("No live user found"); sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"user={user}\n")
+          EOF
+
+      - name: Record
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          timeout $(( ${{ github.event.inputs.duration || 60 }} + 180 )) \
+            python ./src/main.py \
+              -user "${{ steps.pick.outputs.user }}" \
+              -mode manual \
+              -output "$GITHUB_WORKSPACE/output/" \
+              -duration "${{ github.event.inputs.duration || 60 }}" \
+              -no-update-check || echo "main.py exit code: $?"
+
+      - name: Verify output
+        run: |
+          ls -lh "$GITHUB_WORKSPACE/output/"
+          f=$(ls -S "$GITHUB_WORKSPACE"/output/* 2>/dev/null | head -1)
+          if [ -z "$f" ] || [ ! -s "$f" ]; then echo "FAIL: no non-empty recording"; exit 1; fi
+          ffprobe -v error -show_entries format=duration,size -of default=nw=1 "$f"
+          echo "PASS: $f"
+
+      - name: Upload recording
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-recording
+          path: ${{ github.workspace }}/output/
+          if-no-files-found: warn
