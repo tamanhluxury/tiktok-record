@@ -1,15 +1,26 @@
 name: YT 2
 
-# Manual only: the cron schedule was removed on purpose.
+# Manual runs always work. The 24/7 schedule only runs while the repository
+# variable YT2_24H is "on" (Settings > Secrets and variables > Actions > Variables).
+#
+# A shard never runs twice at once: a new job waits for the current one, then
+# takes over. The schedule fires more often than a shift lasts so that a job is
+# always waiting, which also replaces a shard whose machine died. Waiting jobs
+# use no minutes; the older ones show up as "cancelled", that is expected.
 on:
+  schedule:
+    - cron: '17 */2 * * *'
   workflow_dispatch:
     inputs:
       shards:
         description: 'Shards to run, JSON list (1-9)'
         default: '[1,2,3,4,5,6,7,8,9]'
       hours:
-        description: 'Recording time in hours (keep <= 5.2 so uploads fit before the job timeout)'
-        default: '5.2'
+        description: 'Recording time in hours (max 5.5)'
+        default: '5.5'
+      chunk_minutes:
+        description: 'Upload every N minutes (first 5 chunks, the rest at the end)'
+        default: '60'
       scan_workers:
         description: 'Scan threads per shard'
         default: '6'
@@ -20,23 +31,24 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: yt2
-  cancel-in-progress: false
-
 jobs:
   record:
     name: shard ${{ matrix.shard }}
+    if: github.event_name != 'schedule' || vars.YT2_24H == 'on'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ fromJSON(inputs.job_timeout) }}
+    timeout-minutes: ${{ fromJSON(inputs.job_timeout || '350') }}
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(inputs.shards) }}
+        shard: ${{ fromJSON(inputs.shards || '[1,2,3,4,5,6,7,8,9]') }}
+    concurrency:
+      group: yt2-shard-${{ matrix.shard }}
+      cancel-in-progress: false
     env:
       SHARD: ${{ matrix.shard }}
-      HOURS: ${{ inputs.hours }}
-      WORKERS: ${{ inputs.scan_workers }}
+      HOURS: ${{ inputs.hours || '5.5' }}
+      CHUNK_MINUTES: ${{ inputs.chunk_minutes || '60' }}
+      WORKERS: ${{ inputs.scan_workers || '6' }}
       SCAN_STATS_FILE: /tmp/tiktok/scan_stats.tsv
 
     steps:
@@ -82,36 +94,55 @@ jobs:
           CHECK_SKIP_LOOKUP: '1'
         run: python .github/scripts/check_cookies.py
 
-      # The runner stops itself after $HOURS. `exec` lets it receive the
-      # cancel/timeout signal directly and close the files it is writing.
-      - name: Record
-        run: |
-          FREE_GB=$(df --output=avail -BG /tmp | tail -1 | tr -dc 0-9)
-          CAP_GB=$(( FREE_GB > 20 ? FREE_GB - 12 : FREE_GB / 2 ))
-          echo "free disk: ${FREE_GB}GB, output cap: ${CAP_GB}GB"
-          exec python -u kaggle/kaggle_runner.py \
-            --usernames /tmp/shard.txt \
-            --cookies src/cookies.json \
-            --temp-dir /tmp/tiktok/unfinished \
-            --output-dir /tmp/tiktok/videos \
-            --quota-root /tmp/tiktok/videos \
-            --max-output-gb "$CAP_GB" \
-            --keep-on-full \
-            --max-runtime-hours "$HOURS" \
-            --scan-workers "$WORKERS" \
-            --adaptive-scan \
-            --history src/live_history.tsv \
-            --history-out /tmp/tiktok/live_history.tsv \
-            --max-concurrent-recordings 20
+      # Keeps recording in the background while the chunks below upload.
+      - name: Start recorder
+        run: python -u .github/scripts/yt2_recorder.py start
+
+      - name: Chunk 1
+        uses: ./.github/actions/yt2-chunk
+        with:
+          chunk: 1
+          shard: ${{ matrix.shard }}
+
+      - name: Chunk 2
+        uses: ./.github/actions/yt2-chunk
+        with:
+          chunk: 2
+          shard: ${{ matrix.shard }}
+
+      - name: Chunk 3
+        uses: ./.github/actions/yt2-chunk
+        with:
+          chunk: 3
+          shard: ${{ matrix.shard }}
+
+      - name: Chunk 4
+        uses: ./.github/actions/yt2-chunk
+        with:
+          chunk: 4
+          shard: ${{ matrix.shard }}
+
+      - name: Chunk 5
+        uses: ./.github/actions/yt2-chunk
+        with:
+          chunk: 5
+          shard: ${{ matrix.shard }}
+
+      - name: Last chunk
+        run: exec python -u .github/scripts/yt2_recorder.py wait end
 
       # always(): also runs after failure, cancel and job timeout.
+      - name: Stop recorder
+        if: always()
+        run: python -u .github/scripts/yt2_recorder.py stop
+
       # "unfinished" holds raw clips that were cut before conversion (playable).
-      - name: Upload recordings
+      - name: Upload the rest
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: yt2-shard-${{ matrix.shard }}-${{ github.run_id }}
-          path: /tmp/tiktok/
+          name: yt2-shard-${{ matrix.shard }}-part-last-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/tiktok/batch/
           compression-level: 0
           retention-days: 3
           if-no-files-found: warn

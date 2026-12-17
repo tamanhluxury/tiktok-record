@@ -43,7 +43,12 @@ for i in sorted(buckets):
     c = buckets[i]
     tot = sum(c.values())
     print(f"| {i*2}-{i*2+2} | {tot} | {c['room_ok']} ({100*c['room_ok']//tot}%) | {c['no_room_data']} | {c['no_page_data']} | {c['waf']} |")
-files = [os.path.join(r, f) for r, _, fs in os.walk(out_dir) for f in fs if f.endswith(".mp4")]
-print(f"\n- recordings: {len(files)}, >100KB: {sum(os.path.getsize(f) > 102400 for f in files)}")
-for f in sorted(files):
-    print(f"  - {os.path.basename(f)}: {os.path.getsize(f) / 1048576:.1f} MB")
+# recorded.tsv also covers files already uploaded and deleted during the shift.
+listed = os.path.join(out_dir, "recorded.tsv")
+if os.path.exists(listed):
+    files = [(n, int(s)) for n, s in (l.rstrip("\n").split("\t") for l in open(listed, encoding="utf-8"))]
+else:
+    files = [(f, os.path.getsize(os.path.join(r, f))) for r, _, fs in os.walk(out_dir) for f in fs if f.endswith(".mp4")]
+print(f"\n- recordings: {len(files)}, >100KB: {sum(s > 102400 for _, s in files)}, total {sum(s for _, s in files) / 1048576:.0f} MB")
+for f, s in sorted(files):
+    print(f"  - {f}: {s / 1048576:.1f} MB")

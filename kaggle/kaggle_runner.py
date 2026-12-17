@@ -191,6 +191,7 @@ class KaggleRecorderRunner:
 
         self.stop_event = threading.Event()
         self.storage_full = threading.Event()
+        self.rotate_at = 0.0  # segments opened before this are closed (SIGUSR1)
         self.active_lock = threading.Lock()
         self.active_recorders: Dict[str, threading.Thread] = {}
         self.upload_queue: "queue.Queue[Optional[tuple]]" = queue.Queue()
@@ -443,6 +444,9 @@ class KaggleRecorderRunner:
                                 buf.clear()
 
                             if self.stop_event.is_set() or self.storage_full.is_set():
+                                break
+                            if self.rotate_at > seg_start:
+                                log(f"@{user}: rotation requested, starting a new segment.")
                                 break
                             if seg_max_seconds > 0 and (time.time() - seg_start) >= seg_max_seconds:
                                 log(f"@{user}: segment time cap ({self.args.segment_minutes}m) reached, rotating.")
@@ -869,6 +873,10 @@ def main() -> int:
 
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
+    if hasattr(signal, "SIGUSR1"):
+        def _handle_rotate(_signum, _frame):
+            runner.rotate_at = time.time()
+        signal.signal(signal.SIGUSR1, _handle_rotate)
     rc = runner.run()
     sys.stdout.flush()
     sys.stderr.flush()

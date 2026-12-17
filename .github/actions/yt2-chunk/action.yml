@@ -1,0 +1,32 @@
+name: YT 2 chunk
+description: Record until chunk N ends, then upload what was recorded
+inputs:
+  chunk:
+    description: Chunk number, from 1
+    required: true
+  shard:
+    description: Shard number
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Record
+      shell: bash
+      run: exec python -u .github/scripts/yt2_recorder.py wait "${{ inputs.chunk }}"
+
+    - name: Upload
+      id: upload
+      continue-on-error: true
+      uses: actions/upload-artifact@v4
+      with:
+        name: yt2-shard-${{ inputs.shard }}-part-${{ inputs.chunk }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: /tmp/tiktok/batch/
+        compression-level: 0
+        retention-days: 3
+        if-no-files-found: ignore
+
+    # Kept when the upload failed: the next chunk uploads it again.
+    - name: Free disk
+      if: steps.upload.outcome == 'success'
+      shell: bash
+      run: rm -rf /tmp/tiktok/batch && mkdir -p /tmp/tiktok/batch
