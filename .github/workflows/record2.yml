@@ -1,63 +1,79 @@
 name: YT 2
 
+# Manual only: the cron schedule was removed on purpose.
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '0 0,6,12,18 * * *'
+    inputs:
+      shards:
+        description: 'Shards to run, JSON list (1-9)'
+        default: '[1,2,3,4,5,6,7,8,9]'
+      hours:
+        description: 'Recording time in hours (keep <= 5.2 so uploads fit before the job timeout)'
+        default: '5.2'
+      scan_workers:
+        description: 'Scan threads per shard'
+        default: '6'
+      job_timeout:
+        description: 'Hard job timeout in minutes (max 360)'
+        default: '350'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: yt2
+  cancel-in-progress: false
 
 jobs:
-  capture_screenshots:
+  record:
+    name: shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    continue-on-error: true
-    timeout-minutes: 350
-    
+    timeout-minutes: ${{ fromJSON(inputs.job_timeout) }}
     strategy:
+      fail-fast: false
       matrix:
-        usersname:
-          - "usernames1"
-          - "usernames2"
-          - "usernames3"
-          - "usernames4"
-          - "usernames5"
-          - "usernames6"
-          - "usernames7"
-          - "usernames8"
-          - "usernames9"
-    
+        shard: ${{ fromJSON(inputs.shards) }}
+    env:
+      SHARD: ${{ matrix.shard }}
+      HOURS: ${{ inputs.hours }}
+      WORKERS: ${{ inputs.scan_workers }}
+      SCAN_STATS_FILE: /tmp/tiktok/scan_stats.tsv
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-        
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-           python-version: '3.10'
-           
-      - name: Print date and time
-        run: echo "Workflow started at $(TZ='Asia/Ho_Chi_Minh' date)"
-        
-      - name: Install dependencies
-        run: pip install -r ./src/requirements.txt
+          python-version: '3.11'
 
-      - name: Update and upgrade packages
-        run: sudo apt-get update && sudo apt-get upgrade -y
-        
-      - name: Install FFmpeg
-        run: sudo apt-get install -y ffmpeg
-        
-      - name: Ensure config JSON files exist
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q -r src/requirements.txt
+
+      - name: Prepare cookies and shard
         env:
           TIKTOK_COOKIES: ${{ secrets.TIKTOK_COOKIES }}
         run: |
-          mkdir -p src
+          mkdir -p /tmp/tiktok/videos /tmp/tiktok/unfinished
           if [ -n "$TIKTOK_COOKIES" ]; then
             printf '%s' "$TIKTOK_COOKIES" > src/cookies.json
           else
-            echo "WARNING: secret TIKTOK_COOKIES is empty, running without cookies"
+            echo "::warning::secret TIKTOK_COOKIES is empty, running without cookies"
             echo '{}' > src/cookies.json
           fi
-          if [ ! -f src/telegram.json ]; then echo '{}' > src/telegram.json; fi
+          python - <<'PY'
+          import os
+          i = int(os.environ["SHARD"])
+          assert 1 <= i <= 9, "shard must be 1-9"
+          names = [l.strip() for l in open("src/username.txt", encoding="utf-8") if l.strip()]
+          part = names[i - 1::9]
+          open("/tmp/shard.txt", "w", encoding="utf-8").write("\n".join(part) + "\n")
+          print(f"shard {i}: {len(part)} users")
+          PY
 
       # Non-blocking: a failed login only logs a warning, recording still runs.
       - name: Check TikTok login
@@ -66,14 +82,38 @@ jobs:
           CHECK_SKIP_LOOKUP: '1'
         run: python .github/scripts/check_cookies.py
 
-      - name: Create user folders
-        run: mkdir -p $GITHUB_WORKSPACE/${{ matrix.usersname }}
+      # The runner stops itself after $HOURS. `exec` lets it receive the
+      # cancel/timeout signal directly and close the files it is writing.
+      - name: Record
+        run: |
+          FREE_GB=$(df --output=avail -BG /tmp | tail -1 | tr -dc 0-9)
+          CAP_GB=$(( FREE_GB > 20 ? FREE_GB - 12 : FREE_GB / 2 ))
+          echo "free disk: ${FREE_GB}GB, output cap: ${CAP_GB}GB"
+          exec python -u kaggle/kaggle_runner.py \
+            --usernames /tmp/shard.txt \
+            --cookies src/cookies.json \
+            --temp-dir /tmp/tiktok/unfinished \
+            --output-dir /tmp/tiktok/videos \
+            --quota-root /tmp/tiktok/videos \
+            --max-output-gb "$CAP_GB" \
+            --keep-on-full \
+            --max-runtime-hours "$HOURS" \
+            --scan-workers "$WORKERS" \
+            --max-concurrent-recordings 20
 
-      - name: Run Selenium script
-        run: python ./src/main4.py -username ${{ matrix.usersname }}
-      - name: Archive screenshots
-        uses: actions/upload-artifact@v4
+      # always(): also runs after failure, cancel and job timeout.
+      # "unfinished" holds raw clips that were cut before conversion (playable).
+      - name: Upload recordings
         if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.usersname }}
-          path: ${{ matrix.usersname }}
+          name: yt2-shard-${{ matrix.shard }}-${{ github.run_id }}
+          path: /tmp/tiktok/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Report
+        if: always()
+        run: |
+          python .github/scripts/scan_report.py "$SCAN_STATS_FILE" /tmp/shard.txt /tmp/tiktok "shard $SHARD" | tee -a "$GITHUB_STEP_SUMMARY"

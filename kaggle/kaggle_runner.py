@@ -289,7 +289,8 @@ class KaggleRecorderRunner:
 
         # 2) Fallback: move into Kaggle Output only if safely under 20 GB limit
         used_bytes = dir_size_bytes(self.quota_root)
-        if used_bytes + final_size <= self.max_output_bytes:
+        fits = used_bytes + final_size <= self.max_output_bytes
+        if fits or self.args.keep_on_full:
             date_out = self.output_dir / date_folder
             date_out.mkdir(parents=True, exist_ok=True)
             target = date_out / final_path.name
@@ -298,6 +299,9 @@ class KaggleRecorderRunner:
             self._inc_stat("bytes_saved_local", final_size)
             new_gb = (used_bytes + final_size) / (1024 ** 3)
             log(f"SAVED [Local] {final_path.name} ({mb:.1f} MB) -> {date_folder}/ | Output usage: {new_gb:.2f}/{self.args.max_output_gb:.1f} GB")
+            if not fits and not self.rclone_enabled:
+                log("WARN: Output cap reached, keeping this file and stopping the session.")
+                self.storage_full.set()
         else:
             self._inc_stat("dropped_full")
             used_gb = used_bytes / (1024 ** 3)
@@ -558,6 +562,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-dir", default="/kaggle/working/videos", help="Fallback local output directory")
     p.add_argument("--quota-root", default="/kaggle/working", help="Root directory checked against --max-output-gb")
     p.add_argument("--max-output-gb", type=float, default=17.5, help="Hard local output cap in GB (Kaggle limit is 20 GB)")
+    p.add_argument("--keep-on-full", action="store_true", help="At the output cap, keep the last files and stop instead of deleting them")
     p.add_argument("--rclone-remote", default="", help="rclone destination, e.g. gdrive:TikTok_Kaggle")
     p.add_argument("--rclone-conf", default="", help="Path to rclone.conf")
     p.add_argument("--max-runtime-hours", type=float, default=11.3, help="Graceful stop before Kaggle 12h timeout")
