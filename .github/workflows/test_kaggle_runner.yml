@@ -1,0 +1,110 @@
+name: Test kaggle_runner
+
+# Short manual benchmark: one shard, one job. Measures scan time per round.
+on:
+  workflow_dispatch:
+    inputs:
+      shard:
+        description: 'Shard 1-9 of src/username.txt (same split as main4.py)'
+        default: '1'
+      scan_workers:
+        description: 'Concurrent scan threads'
+        default: '6'
+      minutes:
+        description: 'Runtime in minutes'
+        default: '15'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-kaggle-runner
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SHARD: ${{ inputs.shard }}
+      WORKERS: ${{ inputs.scan_workers }}
+      MINUTES: ${{ inputs.minutes }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q -r src/requirements.txt
+
+      - name: Prepare cookies and shard
+        env:
+          TIKTOK_COOKIES: ${{ secrets.TIKTOK_COOKIES }}
+        run: |
+          if [ -n "$TIKTOK_COOKIES" ]; then
+            printf '%s' "$TIKTOK_COOKIES" > /tmp/cookies.json
+          else
+            echo "::warning::secret TIKTOK_COOKIES is empty, running without cookies"
+            echo '{}' > /tmp/cookies.json
+          fi
+          python - <<'PY'
+          import os
+          i = int(os.environ["SHARD"])
+          assert 1 <= i <= 9, "shard must be 1-9"
+          names = [l.strip() for l in open("src/username.txt", encoding="utf-8") if l.strip()]
+          part = names[i - 1::9]
+          open("/tmp/shard.txt", "w", encoding="utf-8").write("\n".join(part) + "\n")
+          print(f"shard {i}: {len(part)} users")
+          PY
+
+      - name: Run kaggle_runner
+        run: |
+          set -o pipefail
+          HOURS=$(python -c "import os; print(float(os.environ['MINUTES']) / 60)")
+          python -u kaggle/kaggle_runner.py \
+            --usernames /tmp/shard.txt \
+            --cookies /tmp/cookies.json \
+            --temp-dir /tmp/rec \
+            --output-dir /tmp/out \
+            --quota-root /tmp/out \
+            --max-output-gb 8 \
+            --max-runtime-hours "$HOURS" \
+            --scan-workers "$WORKERS" \
+            --max-concurrent-recordings 20 \
+            --verbose 2>&1 | tee /tmp/runner.log
+
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo '### Scan rounds'
+            echo '```'
+            grep -E 'Round #|WAF|Max concurrent' /tmp/runner.log || echo 'no completed round'
+            echo '```'
+            echo '### Summary'
+            echo '```'
+            sed -n '/SESSION SUMMARY/,$p' /tmp/runner.log
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          free -h
+          echo "--- recordings"
+          find /tmp/out -type f -name '*.mp4' -print0 | while IFS= read -r -d '' f; do
+            echo "$(basename "$f") $(du -h "$f" | cut -f1) $(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f" 2>&1 | head -1)s"
+          done
+          # Artifact storage is small on the Free plan: keep the log + the smallest clip only.
+          mkdir -p /tmp/sample && cp /tmp/runner.log /tmp/sample/
+          s=$(find /tmp/out -type f -name '*.mp4' -printf '%s %p\n' | sort -n | head -1 | cut -d' ' -f2-)
+          if [ -n "$s" ]; then cp "$s" /tmp/sample/; fi
+
+      - name: Upload log and one sample clip
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaggle-runner-test
+          path: /tmp/sample
+          retention-days: 1
