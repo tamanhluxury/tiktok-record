@@ -144,7 +144,7 @@ jobs:
           name: yt2-shard-${{ matrix.shard }}-part-last-${{ github.run_id }}-${{ github.run_attempt }}
           path: /tmp/tiktok/batch/
           compression-level: 0
-          retention-days: 3
+          retention-days: 20
           if-no-files-found: warn
 
       - name: Report

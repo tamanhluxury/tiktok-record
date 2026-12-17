@@ -22,7 +22,7 @@ runs:
         name: yt2-shard-${{ inputs.shard }}-part-${{ inputs.chunk }}-${{ github.run_id }}-${{ github.run_attempt }}
         path: /tmp/tiktok/batch/
         compression-level: 0
-        retention-days: 3
+        retention-days: 20
         if-no-files-found: ignore
 
     # Kept when the upload failed: the next chunk uploads it again.
