@@ -1,0 +1,102 @@
+name: Compare scan methods
+
+# Manual only. Same shard + same cookies, one method after the other.
+on:
+  workflow_dispatch:
+    inputs:
+      shard:
+        description: 'Shard 1-9 of src/username.txt'
+        default: '1'
+      minutes:
+        description: 'Runtime per method in minutes'
+        default: '10'
+      scan_workers:
+        description: 'kaggle_runner scan threads'
+        default: '6'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compare-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: ${{ matrix.method }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        method: [kaggle_runner, main4]
+    env:
+      SHARD: ${{ inputs.shard }}
+      MINUTES: ${{ inputs.minutes }}
+      WORKERS: ${{ inputs.scan_workers }}
+      METHOD: ${{ matrix.method }}
+      SCAN_STATS_FILE: /tmp/scan_stats.tsv
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q -r src/requirements.txt
+
+      - name: Prepare cookies and shard
+        env:
+          TIKTOK_COOKIES: ${{ secrets.TIKTOK_COOKIES }}
+        run: |
+          [ -n "$TIKTOK_COOKIES" ] || { echo "::error::secret TIKTOK_COOKIES is empty"; exit 1; }
+          printf '%s' "$TIKTOK_COOKIES" > src/cookies.json
+          echo '{}' > src/telegram.json
+          python - <<'PY'
+          import os
+          i = int(os.environ["SHARD"])
+          assert 1 <= i <= 9, "shard must be 1-9"
+          names = [l.strip() for l in open("src/username.txt", encoding="utf-8") if l.strip()]
+          open("/tmp/shard.txt", "w", encoding="utf-8").write("\n".join(names[i - 1::9]) + "\n")
+          PY
+
+      - name: Check TikTok login
+        continue-on-error: true
+        env:
+          CHECK_SKIP_LOOKUP: '1'
+        run: python .github/scripts/check_cookies.py
+
+      - name: Scan
+        run: |
+          monitor() {
+            while true; do
+              echo "[mon $(date -u +%H:%M:%S)] mem_used=$(free -m | awk '/Mem:/{print $3"/"$2"MB"}') swap=$(free -m | awk '/Swap:/{print $3"MB"}') main.py_procs=$(pgrep -fc 'python3 ./src/main.py' || true) stats_lines=$(wc -l < "$SCAN_STATS_FILE" 2>/dev/null || echo 0)"
+              sleep 15
+            done
+          }
+          monitor & MON=$!
+          SECS=$(python -c "import os; print(int(float(os.environ['MINUTES']) * 60))")
+          if [ "$METHOD" = kaggle_runner ]; then
+            mkdir -p /tmp/out
+            python -u kaggle/kaggle_runner.py --usernames /tmp/shard.txt --cookies src/cookies.json \
+              --temp-dir /tmp/rec --output-dir /tmp/out --quota-root /tmp/out --max-output-gb 8 \
+              --max-runtime-hours "$(python -c "print($SECS / 3600)")" \
+              --scan-workers "$WORKERS" --max-concurrent-recordings 20 --verbose
+          else
+            mkdir -p "usernames$SHARD"
+            timeout "$SECS" python -u src/main4.py -username "usernames$SHARD" > /tmp/main4.log 2>&1 || true
+            pkill -INT -f 'python3 ./src/main.py' || true
+            sleep 10
+            pkill -KILL -f 'python3 ./src/main.py' || true
+            ln -s "$PWD/usernames$SHARD" /tmp/out
+          fi
+          kill $MON || true
+
+      - name: Report
+        if: always()
+        run: |
+          python .github/scripts/scan_report.py "$SCAN_STATS_FILE" /tmp/shard.txt "$(readlink -f /tmp/out)" "$METHOD" | tee -a "$GITHUB_STEP_SUMMARY"

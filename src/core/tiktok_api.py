@@ -1,5 +1,7 @@
 import json
+import os
 import re
+import time
 
 from core.tiktok_waf_solver import WAFSolver
 from http_utils.http_client import HttpClient
@@ -7,6 +9,18 @@ from utils.enums import StatusCode, TikTokError
 from utils.logger_manager import logger
 from utils.custom_exceptions import UserLiveError, TikTokRecorderError, \
     LiveNotFound, IPBlockedByWAF
+
+
+def _scan_stat(kind, *fields):
+    """Append one scan outcome to $SCAN_STATS_FILE (no-op when unset)."""
+    path = os.environ.get("SCAN_STATS_FILE")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\t".join([f"{time.time():.1f}", kind, *map(str, fields)]) + "\n")
+    except OSError:
+        pass
 
 
 class TikTokAPI:
@@ -52,9 +66,12 @@ class TikTokAPI:
         ).json()
 
         if 'data' not in data or len(data['data']) == 0:
+            _scan_stat("alive_nodata", room_id)
             return False
 
-        return data['data'][0].get('alive', False)
+        alive = data['data'][0].get('alive', False)
+        _scan_stat("alive" if alive else "not_alive", room_id)
+        return alive
 
     def get_sec_uid(self):
         """
@@ -135,6 +152,7 @@ class TikTokAPI:
                 url=f'https://www.tiktok.com/@{user}/live/'
             ).text
             if 'Please wait...' in content:
+                _scan_stat("waf", user)
                 raise IPBlockedByWAF
 
         pattern = re.compile(
@@ -143,19 +161,25 @@ class TikTokAPI:
         match = pattern.search(content)
 
         if match is None:
+            _scan_stat("no_page_data", user)
             raise UserLiveError(TikTokError.ROOM_ID_ERROR)
 
         data = json.loads(match.group(1))
 
         if 'LiveRoom' not in data and 'CurrentRoom' in data:
+            # Either the user has no live room, or TikTok is silently
+            # throttling us: both look the same here.
+            _scan_stat("no_room_data", user)
             return ""
 
         room_id = data.get('LiveRoom', {}).get('liveRoomUserInfo', {}).get(
             'user', {}).get('roomId', None)
 
         if room_id is None:
+            _scan_stat("no_room_data", user)
             raise UserLiveError(TikTokError.ROOM_ID_ERROR)
 
+        _scan_stat("room_ok", user, room_id)
         return room_id
 
     def get_followers_list(self, sec_uid) -> list:
