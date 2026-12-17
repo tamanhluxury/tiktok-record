@@ -19,6 +19,7 @@ Key design goals:
 """
 
 import argparse
+import heapq
 import json
 import os
 import queue
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -41,11 +43,48 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from core.tiktok_api import TikTokAPI
+from core.tiktok_api import TikTokAPI, _scan_stat
 from utils.custom_exceptions import IPBlockedByWAF, LiveNotFound, UserLiveError
 
 MIN_VALID_BYTES = 100 * 1024  # 100 KB
 BUFFER_BYTES = 512 * 1024     # 512 KB write buffer
+
+# --- adaptive scan (--adaptive-scan) ---
+TIERS = ("hot", "warm", "cold", "none")
+HOT_DAYS = 7                  # last live within a week
+WARM_DAYS = 90
+DEAD_AFTER_MISSES = 5         # readable before, now missing N times in a row
+THROTTLE_WINDOW = 20          # recent lookups of users known to be readable
+THROTTLE_MISS_RATIO = 0.6
+COOLDOWN_MIN_S = 180
+COOLDOWN_MAX_S = 900
+MAX_PACE = 4.0
+
+
+def room_start_time(room_id) -> float:
+    """Room IDs carry their creation time (unix seconds) in the high 32 bits."""
+    try:
+        t = int(room_id) >> 32
+    except (TypeError, ValueError):
+        return 0.0
+    return float(t) if 1_450_000_000 < t < time.time() + 86400 else 0.0
+
+
+class UserState:
+    __slots__ = ("last_live", "pinned", "misses")
+
+    def __init__(self, last_live: float = 0.0, pinned: bool = False):
+        self.last_live = last_live  # 0 = room data never readable
+        self.pinned = pinned
+        self.misses = 0
+
+    def tier(self) -> str:
+        if self.pinned:
+            return "hot"
+        if not self.last_live or self.misses >= DEAD_AFTER_MISSES:
+            return "none"
+        days = (time.time() - self.last_live) / 86400
+        return "hot" if days <= HOT_DAYS else "warm" if days <= WARM_DAYS else "cold"
 
 
 def now_vn() -> datetime:
@@ -156,6 +195,15 @@ class KaggleRecorderRunner:
         self.active_recorders: Dict[str, threading.Thread] = {}
         self.upload_queue: "queue.Queue[Optional[tuple]]" = queue.Queue()
         self.thread_local = threading.local()
+        self.scan_generation = 0  # bumped to make scanner threads open new sessions
+
+        self.state_lock = threading.Lock()
+        self.states = self._load_history(args.history) if args.adaptive_scan else {}
+        self.intervals = dict(zip(TIERS, (
+            args.hot_interval, args.warm_interval, args.cold_interval, args.none_interval)))
+        self.recent_known: deque = deque(maxlen=THROTTLE_WINDOW)
+        self.throttled = threading.Event()
+        self.pace = 1.0
 
         self.stats_lock = threading.Lock()
         self.stats = {
@@ -167,6 +215,7 @@ class KaggleRecorderRunner:
             "dropped_full": 0,
             "discarded_small": 0,
             "waf_hits": 0,
+            "throttle_pauses": 0,
             "bytes_uploaded": 0,
             "bytes_saved_local": 0,
         }
@@ -187,6 +236,37 @@ class KaggleRecorderRunner:
                 result.append(u)
         return result
 
+    def _load_history(self, path: str) -> Dict[str, UserState]:
+        """Read `user<TAB>last live (VN time)`; `pin` as the date = always scan first."""
+        states = {u: UserState() for u in self.usernames}
+        if path and os.path.exists(path):
+            for line in Path(path).read_text(encoding="utf-8").splitlines():
+                if line.startswith("#") or "\t" not in line:
+                    continue
+                user, when = (x.strip() for x in line.split("\t")[:2])
+                st = states.get(user)
+                if st is None:
+                    continue
+                if when.lower() == "pin":
+                    st.pinned = True
+                    continue
+                try:
+                    st.last_live = datetime.strptime(when, "%Y-%m-%d %H:%M").replace(tzinfo=VN_TZ).timestamp()
+                except ValueError:
+                    log(f"WARN: bad date in history for @{user}: {when!r}")
+        elif path:
+            log(f"WARN: history file not found: {path} (tiers will be learned in the first pass).")
+        return states
+
+    def _save_history(self, path: str) -> None:
+        with self.state_lock:
+            rows = [(st.last_live, u, st.pinned) for u, st in self.states.items() if st.last_live or st.pinned]
+        rows.sort(key=lambda r: (not r[2], -r[0], r[1]))
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            for last, user, pinned in rows:
+                when = "pin" if pinned else datetime.fromtimestamp(last, VN_TZ).strftime("%Y-%m-%d %H:%M")
+                f.write(f"{user}\t{when}\n")
+
     def _check_rclone_ready(self) -> bool:
         if not self.rclone_remote:
             log("Storage mode: Kaggle Output fallback only (no --rclone-remote set).")
@@ -202,9 +282,10 @@ class KaggleRecorderRunner:
 
     def _get_scanner_api(self) -> TikTokAPI:
         api = getattr(self.thread_local, "api", None)
-        if api is None:
+        if api is None or self.thread_local.generation != self.scan_generation:
             api = TikTokAPI(proxy=self.args.proxy, cookies=self.cookies)
             self.thread_local.api = api
+            self.thread_local.generation = self.scan_generation
         return api
 
     def _verify_login_nonblocking(self) -> None:
@@ -438,6 +519,189 @@ class KaggleRecorderRunner:
             t.start()
             self._inc_stat("live_detected")
 
+    # ---- adaptive scan -------------------------------------------------
+
+    def _is_recording(self, user: str) -> bool:
+        with self.active_lock:
+            t = self.active_recorders.get(user)
+            return bool(t and t.is_alive())
+
+    def _adaptive_probe(self, user: str) -> str:
+        """Look one user up, start a recorder if live. Returns ok/miss/error."""
+        api = self._get_scanner_api()
+        room_id, outcome = "", "miss"
+        try:
+            room_id = api.get_room_id_from_user(user)
+            if room_start_time(room_id):
+                outcome = "ok"
+        except IPBlockedByWAF:
+            self._inc_stat("waf_hits")
+            self.throttled.set()
+        except (UserLiveError, LiveNotFound):
+            pass
+        except Exception as e:  # network trouble says nothing about the user
+            outcome = "error"
+            if self.args.verbose:
+                log(f"Probe error @{user}: {type(e).__name__}: {e}")
+
+        with self.state_lock:
+            st = self.states[user]
+            # Throttled pages look exactly like "no live room", so only users
+            # that were readable before can tell the two apart.
+            if outcome != "error" and st.last_live and st.misses < DEAD_AFTER_MISSES:
+                self.recent_known.append(outcome == "ok")
+                if outcome == "miss":
+                    st.misses += 1
+                bad = self.recent_known.count(False)
+                if len(self.recent_known) == THROTTLE_WINDOW and bad >= THROTTLE_WINDOW * THROTTLE_MISS_RATIO:
+                    self.throttled.set()
+            if outcome == "ok":
+                st.misses = 0
+                st.last_live = max(st.last_live, room_start_time(room_id))
+
+        if room_id and outcome != "error":
+            try:
+                alive = api.is_room_alive(room_id)
+            except Exception as e:
+                alive = False
+                if self.args.verbose:
+                    log(f"Alive check error @{user}: {type(e).__name__}: {e}")
+            if alive:
+                with self.state_lock:
+                    st.last_live = time.time()
+                log(f"LIVE FOUND: @{user} (room {room_id})")
+                self._start_recorder_if_idle(user, room_id)
+        return outcome
+
+    def _pause_scan(self, seconds: float) -> None:
+        """Wait, but wake up for stop, deadline or full disk. Recordings go on."""
+        end = min(time.time() + seconds, self.deadline)
+        while time.time() < end and not self.storage_full.is_set():
+            if self.stop_event.wait(timeout=min(2, max(0, end - time.time()))):
+                return
+
+    def _scan_order(self) -> List[str]:
+        """Hot users first, most recent live first inside each tier."""
+        with self.state_lock:
+            return sorted(self.usernames, key=lambda u: (
+                TIERS.index(self.states[u].tier()), not self.states[u].pinned, -self.states[u].last_live))
+
+    def _throttle_cooldown(self, attempt: int) -> bool:
+        """Pause scanning, then test a few known users. True = data is back."""
+        pause = min(COOLDOWN_MAX_S, COOLDOWN_MIN_S * 2 ** attempt)
+        self._inc_stat("throttle_pauses")
+        _scan_stat("throttled", int(pause))
+        log(f"WARN: TikTok is hiding room data (throttled) -> scan paused {pause:.0f}s, recordings continue.")
+        self._pause_scan(pause)
+        if self.stop_event.is_set() or self.storage_full.is_set() or time.time() >= self.deadline:
+            return False
+
+        self.scan_generation += 1
+        with self.state_lock:
+            self.recent_known.clear()
+            for st in self.states.values():
+                if st.misses < DEAD_AFTER_MISSES:
+                    st.misses = 0
+        self.throttled.clear()
+        known = [u for u in self._scan_order() if self.states[u].last_live and not self._is_recording(u)]
+        canaries = random.sample(known[:30], min(5, len(known)))
+        results = []
+        for u in canaries:
+            results.append(self._adaptive_probe(u))
+            self._pause_scan(2)
+        good = results.count("ok")
+        if self.throttled.is_set() or (canaries and good * 2 <= len(canaries)):
+            log(f"WARN: still throttled ({good}/{len(canaries)} test users readable).")
+            return False
+        self.pace = min(MAX_PACE, self.pace * 1.5)
+        _scan_stat("resumed", f"{self.pace:.2f}")
+        log(f"Scan resumed ({good}/{len(canaries)} test users readable), now {self.pace:.2f}x slower than normal.")
+        return True
+
+    def _adaptive_loop(self) -> None:
+        heap: List[tuple] = []
+
+        def seed() -> None:
+            now = time.time()
+            heap[:] = [(now + i * 1e-3, u) for i, u in enumerate(self._scan_order())]
+            heapq.heapify(heap)
+
+        seed()
+        tiers = Counter(st.tier() for st in self.states.values())
+        log(f"Adaptive scan | {dict(tiers)} | intervals(s)={self.intervals}")
+        slots = threading.Semaphore(self.args.scan_workers)
+        done: Counter = Counter()
+        next_report = time.time() + 120
+        attempt, last_resume = 0, 0.0
+
+        def work(user: str) -> None:
+            outcome = "error"
+            try:
+                outcome = self._adaptive_probe(user)
+            except Exception as e:
+                log(f"ERROR: probe @{user}: {type(e).__name__}: {e}")
+            finally:
+                with self.state_lock:
+                    done[outcome] += 1
+                    wait = self.intervals[self.states[user].tier()] * self.pace
+                    heapq.heappush(heap, (time.time() + wait * random.uniform(0.9, 1.1), user))
+                slots.release()
+
+        with ThreadPoolExecutor(max_workers=self.args.scan_workers) as pool:
+            while not self.stop_event.is_set():
+                now = time.time()
+                if now >= self.deadline:
+                    log("Reached max runtime deadline. Initiating graceful shutdown...")
+                    break
+                if self.storage_full.is_set():
+                    log("Local output quota full (and no rclone). Initiating graceful shutdown...")
+                    break
+
+                if now >= next_report:
+                    next_report = now + 120
+                    with self.state_lock:
+                        tiers = Counter(st.tier() for st in self.states.values())
+                        counts, backlog = dict(done), sum(d <= now for d, _ in heap)
+                        done.clear()
+                    with self.active_lock:
+                        active = list(self.active_recorders)
+                    self._inc_stat("scan_rounds")
+                    log(f"Scan 2m | lookups={counts} | overdue={backlog} | tiers={dict(tiers)} | "
+                        f"pace={self.pace:.2f}x | recording={len(active)} {active[:6]} | "
+                        f"rem={(self.deadline - now) / 3600:.2f}h")
+
+                if self.throttled.is_set():
+                    # Let running probes finish so every user is back in the heap.
+                    for _ in range(self.args.scan_workers):
+                        slots.acquire()
+                    if now - last_resume > 1800:
+                        attempt = 0
+                    ok = self._throttle_cooldown(attempt)
+                    attempt += 1
+                    if ok:
+                        last_resume = time.time()
+                        seed()
+                    else:
+                        self.throttled.set()
+                    for _ in range(self.args.scan_workers):
+                        slots.release()
+                    continue
+
+                with self.state_lock:
+                    item = heapq.heappop(heap) if heap and heap[0][0] <= now else None
+                if item is None:
+                    self.stop_event.wait(timeout=0.5)
+                    continue
+                user = item[1]
+                if self._is_recording(user):
+                    with self.state_lock:
+                        heapq.heappush(heap, (now + 60, user))
+                    continue
+                slots.acquire()
+                pool.submit(work, user)
+                self.stop_event.wait(timeout=self.args.lookup_gap * self.pace * random.uniform(0.7, 1.3))
+        self.stop_event.set()
+
     def run(self) -> int:
         log(
             f"Starting KaggleRunner | users={len(self.usernames)} | "
@@ -453,6 +717,8 @@ class KaggleRecorderRunner:
         waf_backoff = 0
 
         try:
+            if self.args.adaptive_scan:
+                self._adaptive_loop()
             while not self.stop_event.is_set():
                 remaining = self.deadline - time.time()
                 if remaining <= 0:
@@ -531,6 +797,11 @@ class KaggleRecorderRunner:
             self.upload_queue.put(None)
             uploader.join(timeout=900)
 
+            if self.args.history_out:
+                try:
+                    self._save_history(self.args.history_out)
+                except OSError as e:
+                    log(f"WARN: could not write {self.args.history_out}: {e}")
             self._print_summary()
 
         return 0
@@ -550,6 +821,7 @@ class KaggleRecorderRunner:
         log(f"  Discarded (<100KB): {self.stats['discarded_small']}")
         log(f"  Dropped (cap full): {self.stats['dropped_full']}")
         log(f"  WAF hits          : {self.stats['waf_hits']}")
+        log(f"  Throttle pauses   : {self.stats['throttle_pauses']}")
         log(f"  Final output size : {out_gb:.2f} GB / {self.args.max_output_gb:.1f} GB cap")
         log("=" * 60)
 
@@ -575,6 +847,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-concurrent-recordings", type=int, default=12, help="Max simultaneous live recordings")
     p.add_argument("--proxy", default=None, help="Optional HTTP proxy for room_id lookups")
     p.add_argument("--max-rounds", type=int, default=0, help="Stop after N scan rounds (0 = unlimited, for testing)")
+    p.add_argument("--adaptive-scan", action="store_true", help="Scan recently-live users often and the rest rarely; pause when TikTok throttles")
+    p.add_argument("--history", default="", help="TSV `user<TAB>last live` used to order the first pass (adaptive scan)")
+    p.add_argument("--history-out", default="", help="Write the updated history here on exit (adaptive scan)")
+    p.add_argument("--hot-interval", type=float, default=120, help="Seconds between checks: live in the last 7 days")
+    p.add_argument("--warm-interval", type=float, default=300, help="Seconds between checks: live in the last 90 days")
+    p.add_argument("--cold-interval", type=float, default=900, help="Seconds between checks: last live is older")
+    p.add_argument("--none-interval", type=float, default=1800, help="Seconds between checks: no live room seen")
+    p.add_argument("--lookup-gap", type=float, default=0.65, help="Average seconds between two lookups (adaptive scan)")
     p.add_argument("--verbose", action="store_true", help="Log individual probe exceptions")
     return p
 

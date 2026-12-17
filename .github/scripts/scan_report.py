@@ -34,6 +34,10 @@ print(f"- users in shard: {n}, checked at least once: {len(checks)}, checked 2+ 
 print(f"- users whose room data was readable at least once: {len(ok_users)}")
 print(f"- lookups total: {sum(checks.values())}")
 print(f"- users detected LIVE: {len(live)} {sorted(live)}")
+for t, kind, a, _ in rows:
+    if kind in ("throttled", "resumed"):
+        what = f"throttled, paused {a}s" if kind == "throttled" else f"resumed at {a}x slower"
+        print(f"- minute {(t - t0) / 60:.0f}: {what}")
 print("\n| minutes | lookups | room data OK | no room data | no page data | WAF |\n|---|---|---|---|---|---|")
 for i in sorted(buckets):
     c = buckets[i]

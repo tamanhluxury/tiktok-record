@@ -99,6 +99,9 @@ jobs:
             --keep-on-full \
             --max-runtime-hours "$HOURS" \
             --scan-workers "$WORKERS" \
+            --adaptive-scan \
+            --history src/live_history.tsv \
+            --history-out /tmp/tiktok/live_history.tsv \
             --max-concurrent-recordings 20
 
       # always(): also runs after failure, cancel and job timeout.
