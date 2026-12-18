@@ -59,12 +59,27 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: pip
+          cache-dependency-path: src/requirements.txt
 
+      # apt mirrors sometimes hang (once 19 minutes): cap the wait, then fall
+      # back to a static ffmpeg build so the shift starts on time.
       - name: Install dependencies
+        timeout-minutes: 10
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
-          pip install -q -r src/requirements.txt
+          apt_ffmpeg() {
+            timeout 150 sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update -qq &&
+            timeout 150 sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          }
+          if ! apt_ffmpeg; then
+            echo "::warning::apt was too slow, using a static ffmpeg build"
+            curl -fsSL --retry 3 --max-time 240 -o /tmp/ffmpeg.tar.xz \
+              https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz
+            tar -xJf /tmp/ffmpeg.tar.xz -C /tmp
+            sudo cp /tmp/ffmpeg-*-static/ffmpeg /tmp/ffmpeg-*-static/ffprobe /usr/local/bin/
+          fi
+          ffmpeg -version | head -1
+          timeout 300 pip install -q -r src/requirements.txt
 
       - name: Prepare cookies and shard
         env:
